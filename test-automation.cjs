@@ -16,13 +16,17 @@ const teacher = s => s.slice(s.indexOf("    if (teacherCommentPage.includes(nowu
 const expectedTeacher = teacher(original).split("\n").flatMap(line =>
     line.includes('document.querySelector("#evaText").textContent') ?
     ["        fillAIQuestions();","        if (!fillCourseComment(now_classname)) return;"] : [line]
-).join("\n");
+).join("\n").replace(
+    '        } catch {\n            document.querySelector("input[value=\'确认\']").click();\n        }',
+    '        } catch {\n            // 原版末门教师问卷的确认：先退出轮询，再确认，避免回到首页开启下一轮。\n            const confirm = document.querySelector("input[value=\'确认\']");\n            if (confirm) {\n                StopEvaluate();\n                confirm.click();\n            }\n        }'
+);
 assert.equal(teacher(source), expectedTeacher);
 assert.ok(source.includes("setInterval(StartEvaluate, 400)"));
 assert.ok(source.includes("setInterval(WindowDraw, 5)"));
 
 const memory = new Map();
 const timers = [];
+const cleared = [];
 let fields=[], rows=[], links=[], radios=[], boxes=[], field=null, buttons={};
 const location = {pathname:"/https/token/eams/evaluate!search.action"};
 function button() { return { clicks:0,click(){this.clicks++;} }; }
@@ -61,7 +65,7 @@ const sandbox={
     GM_getValue:(k,d)=>memory.has(k)?memory.get(k):d,
     GM_setValue:(k,v)=>memory.set(k,v),
     setInterval(fn,delay){timers.push({fn,delay});return timers.length;},
-    clearInterval(){},GM_addStyle(){}
+    clearInterval(id){cleared.push(id)},GM_addStyle(){}
 };
 vm.createContext(sandbox);
 vm.runInContext(source+"\n;globalThis.test = { StartEvaluate, AutoEvaluate, getEamsPath, comments, COMMENT_HISTORY_KEY, STORE_KEY };",sandbox);
@@ -72,6 +76,8 @@ const next=button();
 buttons["input[value='下一步']"]=next;
 t.AutoEvaluate();
 assert.equal(timers[1].delay,400);
+t.AutoEvaluate();
+assert.equal(timers.length,2,"重复点击开始不创建多个轮询");
 timers[1].fn();
 assert.equal(fields[0].value,"5");
 assert.equal(fields[1].value,"3");
@@ -123,4 +129,21 @@ assert.ok(t.comments[5].includes(field.value));
 assert.notEqual(field.value,firstDraft);
 assert.equal(buttons["input[value='确认']"].clicks,1);
 assert.equal(buttons["input[value='提交']"].clicks,0);
+assert.ok(cleared.includes(2),"末门确认前停止轮询");
+setPage("evaluate!search.action");
+fields=[rating("信号与系统","W0101750",5)];
+buttons["input[value='下一步']"]=button();
+t.StartEvaluate();
+assert.equal(buttons["input[value='下一步']"].clicks,0,"完成后返回首页不会再启动新一轮");
+// 另一种流程：未经过确认直接返回首页，也要停止。
+setPage("evaluate!textbookEvalIndex.action");
+buttons["input[value='提交，进入教师评教']"]=button();
+t.AutoEvaluate();
+t.StartEvaluate();
+setPage("evaluate!search.action");
+fields=[rating("信号与系统","W0101750",5)];
+buttons["input[value='下一步']"]=button();
+t.StartEvaluate();
+assert.equal(buttons["input[value='下一步']"].clicks,0);
+assert.ok(cleared.includes(3));
 console.log("PASS: original WindowDraw, textbook branches and teacher progression unchanged; manual stars, real tiered comments, three AI answers, 400ms polling, WebVPN/direct and original final confirmation");

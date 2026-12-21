@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         电子科技大学自动评教脚本
 // @namespace    https://github.com/FoxSuzuran
-// @version      2.4.1
+// @version      2.4.2
 // @description  首页手动打星，原版自动评教流程，按星级生成评语，自动选择 AI 题，支持 WebVPN。
 // @author       Suzuran
 // @match        https://eams.uestc.edu.cn/eams/*
@@ -265,14 +265,26 @@ unsafeWindow.confirm = function confirm() {
     return true;
 }
 
+var evaluateTimer = null;
+var hasLeftStarPage = false;
+
+function StopEvaluate() {
+    if (evaluateTimer !== null) clearInterval(evaluateTimer);
+    evaluateTimer = null;
+}
+
 function AutoEvaluate() {
+    if (evaluateTimer !== null) return;
+    nowurl = getEamsPath();
     if (nowurl.includes("evaluate")) {
         // 首页保留用户手动打星，不再强制覆盖为五星或四星。
         if (tearcherStarPage.includes(getEamsPath()) && !saveManualStars()) {
             window.alert("请先在首页手动为所有课程打星，再点击开始评教。");
             return;
         }
-        setInterval(StartEvaluate, 400);
+        hasLeftStarPage = !tearcherStarPage.includes(nowurl);
+        last_classname = "";
+        evaluateTimer = setInterval(StartEvaluate, 400);
     }
 }
 
@@ -340,8 +352,16 @@ function WindowDraw() {
 }
 
 function StartEvaluate() {
+    if (evaluateTimer === null) return;
     nowurl = getEamsPath();
     console.log(nowurl);
+
+    // 评教已从首页进入后续阶段，再返回首页代表本轮结束。
+    if (!tearcherStarPage.includes(nowurl)) hasLeftStarPage = true;
+    else if (hasLeftStarPage) {
+        StopEvaluate();
+        return;
+    }
 
     if (tearcherStarPage.includes(nowurl)) {
         // 仅记录首页手动星级，原版下一步调用保持不变。
@@ -379,7 +399,12 @@ function StartEvaluate() {
                 last_classname = now_classname;
             }
         } catch {
-            document.querySelector("input[value='确认']").click();
+            // 原版末门教师问卷的确认：先退出轮询，再确认，避免回到首页开启下一轮。
+            const confirm = document.querySelector("input[value='确认']");
+            if (confirm) {
+                StopEvaluate();
+                confirm.click();
+            }
         }
     }
 }
