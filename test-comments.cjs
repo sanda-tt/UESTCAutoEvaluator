@@ -12,7 +12,7 @@ function load() {
         GM_setValue: (k, v) => memory.set(k, v)
     };
     vm.createContext(sandbox);
-    vm.runInContext(source + "\n;globalThis.test = { comments, draftFor, normalize, COMMENT_HISTORY_KEY, getEamsPath, matchCourseStar };", sandbox);
+    vm.runInContext(source + "\n;globalThis.test = { comments, draftFor, normalize, COMMENT_HISTORY_KEY, getEamsPath, matchCourseStar, courseStar, STORE_KEY };", sandbox);
     return sandbox.test;
 }
 
@@ -32,6 +32,9 @@ const records = [
 ];
 assert.equal(t.matchCourseStar(records,"教师评教 概率论与数理统计 D1100735"),3);
 assert.equal(t.matchCourseStar(records,"未知课程"),null);
+memory.set(t.STORE_KEY, records);
+assert.equal(t.courseStar("未知课程"),4);
+assert.equal(t.courseStar("概率论与数理统计 D1100735"),3);
 assert.equal(t.matchCourseStar(records,"信号与系统 概率论与数理统计"),null);
 
 const generated = new Set();

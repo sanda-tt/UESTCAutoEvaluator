@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         电子科技大学自动评教脚本
 // @namespace    https://github.com/FoxSuzuran
-// @version      2.4.0
+// @version      2.4.1
 // @description  首页手动打星，原版自动评教流程，按星级生成评语，自动选择 AI 题，支持 WebVPN。
 // @author       Suzuran
 // @match        https://eams.uestc.edu.cn/eams/*
@@ -186,25 +186,10 @@ function matchCourseStar(records, classname) {
     return stars.length === 1 && comments[stars[0]] ? stars[0] : null;
 }
 
-let unmatchedPrompted = "";
-const manualOverrides = new Map();
-
 function courseStar(classname) {
     const records = GM_getValue(STORE_KEY, []);
-    const matched = matchCourseStar(records, classname);
-    if (matched !== null) return matched;
-    if (manualOverrides.has(classname)) return manualOverrides.get(classname);
-    if (unmatchedPrompted === classname) return null;
-    unmatchedPrompted = classname;
-
-    const answer = window.prompt(
-        "未能从首页记录唯一识别当前课程：\n" + classname.trim().slice(0, 200) +
-        "\n请输入你给这门课程的星级（1–5），取消则暂不自动填写这门课。", ""
-    );
-    if (!/^[1-5]$/.test(String(answer || "").trim())) return null;
-    const star = Number(answer);
-    manualOverrides.set(classname, star);
-    return star;
+    // 无法匹配首页星级时直接使用四星档次，不弹窗。
+    return matchCourseStar(records, classname) ?? 4;
 }
 
 let draftClass = "";
@@ -287,7 +272,6 @@ function AutoEvaluate() {
             window.alert("请先在首页手动为所有课程打星，再点击开始评教。");
             return;
         }
-        unmatchedPrompted = "";
         setInterval(StartEvaluate, 400);
     }
 }
