@@ -2,8 +2,8 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
 const source = fs.readFileSync(require("node:path").join(__dirname, "UESTC_Evaluator_v2.user.js"), "utf8")
-    .replace(/    update\(\);\s*setInterval\(update, 750\);/, 
-        "    globalThis.test = { startRun, getRun, setRun, pauseRun, pageType, stepKey, runStep, advanceOnce, handlePending, fillTextbook, fillTeacher, eamsPath, radioGroups };");
+    .replace(/    update\(\);\s*setInterval\(update, 400\);/, 
+        "    globalThis.test = { startRun, getRun, setRun, pauseRun, pageType, stepKey, runStep, advanceOnce, handlePending, update, fillTextbook, fillTeacher, eamsPath, radioGroups };");
 const saved = new Map();
 const session = new Map();
 const location = { pathname: "/https/vpn-token/eams/evaluate!search.action", search: "?language=zh" };
@@ -36,6 +36,7 @@ function query(selector) {
     if (selector === "input[type='hidden']") return fields;
     if (selector === "a[onclick]" || selector === "tr a[onclick]") return links;
     if (selector === "input[type='radio']") return radios;
+    if (selector === "input[type='radio'][value='0']") return radios.filter(r => r.value === "0");
     if (selector === "input[type='checkbox']") return boxes;
     if (selector === "#evaText") return field ? [field] : [];
     return buttons[selector] ? [buttons[selector]] : [];
@@ -72,6 +73,16 @@ fields=[courseRow("信号与系统",5),courseRow("概率论与数理统计",3)];
 assert.equal(t.startRun(),true);
 assert.equal(t.getRun().records[1].star,3);
 assert.equal(t.getRun().config.textbook,"original");
+assert.equal(t.getRun().config.teacherStars,"original");
+// Regression: other same-origin frames share sessionStorage and MUST NOT stop the run.
+location.pathname="/https/vpn-token/eams/home.action";
+const unrelated=load();
+unrelated.update();
+assert.equal(t.getRun().active,true);
+location.pathname="/https/vpn-token/eams/evaluate.action";
+load().update();
+assert.equal(t.getRun().active,true);
+location.pathname="/https/vpn-token/eams/evaluate!search.action";
 const homeNext =new El();
 assert.equal(t.advanceOnce(homeNext,t.stepKey("stars"),"next"),true);
 assert.equal(t.advanceOnce(homeNext,t.stepKey("stars"),"next"),false);
@@ -87,7 +98,7 @@ t.setRun({...t.getRun(),active:true,pending:{key:t.stepKey("stars"),at:now}});
 assert.equal(fields[1].value,"3");
 t=go(t,"evaluate!textbookEvalIndex.action");
 assert.equal(t.pageType(),"booklist");
-const bookLink=new El({innerText:"评价",attrs:{onclick:"textbookEval.action?evaTextbook.id=7"},row:{}});
+const bookLink=new El({innerText:"教材名称",attrs:{onclick:"originalBookAction()"},row:{}});
 links=[bookLink];
 t.runStep("booklist",t.stepKey("booklist"),t.getRun());
 assert.equal(bookLink.clicks,1);
@@ -119,7 +130,7 @@ radios=[yes,no];
 let teacherNext=new El();
 buttons["input[value='下一步']"]=teacherNext;
 t.runStep("teacher",t.stepKey("teacher"),t.getRun());
-assert.equal(fields[0].value,"3");
+assert.equal(fields[0].value,"5"); // original questionnaire rating; draft follows 3-star course
 assert.ok(field.value.length>0);
 assert.equal(boxes[0].checked,true);
 assert.equal(yes.checked,true);
@@ -143,7 +154,7 @@ assert.equal(t.getRun().active,false);
 assert.equal(teacherNext.clicks,0);
 t.setRun({...t.getRun(),active:true,override:{key:t.stepKey("teacher"),star:2}});
 t.runStep("teacher",t.stepKey("teacher"),t.getRun());
-assert.equal(fields[0].value,"2");
+assert.equal(fields[0].value,"5");
 assert.equal(teacherNext.clicks,1);
 t=go(t,"evaluate!loadQtnaire.action");
 rows=[{innerText:"教师评教"},{innerText:"信号与系统"}];
@@ -153,6 +164,6 @@ let confirm=new El();buttons["input[value='确认']"]=confirm;
 t.runStep("teacher",t.stepKey("teacher"),t.getRun());
 assert.equal(fields[0].value,"5");
 assert.ok(field.value.length>0);
-assert.equal(confirm.clicks,0);
+assert.equal(confirm.clicks,1); // original teacher confirmation; never click final 提交
 assert.equal(t.getRun().active,false);
-console.log("PASS: manual homepage grades preserved; cross-page session; textbook automation; teacher tiers, checkbox/AI filling; pause when course unknown; final confirmation untouched; no duplicate clicks; timeout and stale-draft replacement verified.");
+console.log("PASS: manual homepage grades preserved; cross-page session; textbook automation; teacher tiers, checkbox/AI filling; pause when course unknown; original downstream selectors and confirmation; other frames do not pause; no duplicate clicks; timeout and stale-draft replacement verified.");

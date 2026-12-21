@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UESTC 评教助手（手动星级 + 分档评语）
 // @namespace    https://github.com/FoxSuzuran
-// @version      2.2.0
+// @version      2.3.0
 // @description  首页手动打星，后续自动完成教材与教师评价、分档评语，保留最终人工提交，支持 WebVPN。
 // @match        https://eams.uestc.edu.cn/eams/*
 // @match        https://webvpn.uestc.edu.cn/https/*/eams/*
@@ -269,10 +269,10 @@
     }
 
     // 每次运行仅限当前标签页和正常的教务系统会话；不会在其他标签页自动启动。
-    const RUN_KEY = "uestc_eval_v22_autorun";
+    const RUN_KEY = "uestc_eval_v23_autorun";
     const WAIT_MS = 12000;
     const MAX_RUN_MS = 60 * 60 * 1000;
-    const defaults = { textbook: "original", checks: "original", ai: "yes" };
+    const defaults = { textbook: "original", checks: "original", ai: "yes", teacherStars: "original" };
 
     function getRun() {
         try {
@@ -322,19 +322,14 @@
     }
 
     function control(selector) {
-        const matches = [...document.querySelectorAll(selector)].filter(usable);
-        return matches.length === 1 ? matches[0] : null;
+        return [...document.querySelectorAll(selector)].find(usable) || null;
     }
 
+    // 恢复 1.0 的教材列表选择逻辑：第一个 a[onclick] 即下一本教材。
     function textbookLinks() {
-        return [...document.querySelectorAll("a[onclick]")].filter(el => {
-            if (!usable(el) || !el.closest("tr")) return false;
-            const text = normalize(visibleText(el));
-            const action = el.getAttribute("onclick") || "";
-            if (/已评价|已评教|查看结果|修改评价|详情/.test(text)) return false;
-            return /textbookEval|evaTextbook(?:\.id|%2eid)/i.test(action) ||
-                /^(评价|评教|评教材|教材评价|开始评价|去评价|未评价|未评教)$/.test(text);
-        });
+        return [...document.querySelectorAll("a[onclick]")].filter(el =>
+            usable(el) && !el.closest("#uestc-eval-helper-v2")
+        );
     }
 
     function radioGroups() {
@@ -355,16 +350,12 @@
         return radio.checked;
     }
 
+    // 原版教材题默认选择 value=0，不增加新版的题目结构猜测。
     function fillTextbook(policy) {
-        const groups = radioGroups();
-        if (!groups.length) return "未识别教材评价选项，请检查页面。";
-        for (const group of groups) {
-            if (group.some(radio => radio.checked)) continue;
-            if (policy !== "original") return "请完成教材单选题，再继续自动评教。";
-            const targets = group.filter(radio => radio.value === "0");
-            if (targets.length !== 1 || !selectRadio(targets[0])) {
-                return "存在未识别的教材评价选项，请手动选择后继续。";
-            }
+        if (policy === "original") {
+            document.querySelectorAll("input[type='radio'][value='0']").forEach(item => {
+                if (!item.disabled) item.checked = true;
+            });
         }
         return "";
     }
@@ -382,21 +373,18 @@
 
     function fillTeacher(star, config, key = stepKey("teacher")) {
         if (!comments[star]) return "课程星级未识别，请在助手中选择正确课程或星级。";
-        if (!setTeacherStars(star)) return "教师评分字段未识别，请手动核对。";
+        // 恢复 1.0 的教师问卷默认五星；首页星级用于分档评语。
+        // 可在首页主动改为教师问卷也跟随课程星级。
+        const teacherStar = config.teacherStars === "course" ? star : 5;
+        setTeacherStars(teacherStar);
 
         if (config.checks === "original") {
-            const checkboxes = [...document.querySelectorAll("input[type='checkbox']")]
-                .filter(el => usable(el) && !el.closest("#uestc-eval-helper-v2"));
-            for (const checkbox of checkboxes) {
-                if (!checkbox.checked) checkbox.click();
-                if (!checkbox.checked) return "有教师复选项未能填写，请手动检查后继续。";
-            }
+            document.querySelectorAll("input[type='checkbox']").forEach(item => {
+                if (!item.disabled && !item.closest("#uestc-eval-helper-v2")) item.checked = true;
+            });
         }
 
         if (config.ai === "yes") prefillAI();
-        if (radioGroups().some(group => !group.some(radio => radio.checked))) {
-            return "还有无法自动确定的单选题，请按实际情况回答后继续。";
-        }
 
         const field = document.querySelector("#evaText");
         if (!field) return "未找到教师评语输入框。";
@@ -455,7 +443,7 @@
     }
 
     let panel, status, currentMode = "", currentTeacherKey = "", currentField;
-    let courseSelect, starSelect, textbookSelect, checksSelect, aiSelect;
+    let courseSelect, starSelect, textbookSelect, checksSelect, aiSelect, teacherStarsSelect;
     let lastObservedKey = "", lastObservedAt = 0, missingFieldSince = 0;
 
     function setStatus(message) {
@@ -508,7 +496,8 @@
         return {
             textbook: textbookSelect?.value || defaults.textbook,
             checks: checksSelect?.value || defaults.checks,
-            ai: aiSelect?.value || defaults.ai
+            ai: aiSelect?.value || defaults.ai,
+            teacherStars: teacherStarsSelect?.value || defaults.teacherStars
         };
     }
 
@@ -524,7 +513,7 @@
     }
 
     function showFirstPage() {
-        const p = makePanel("UESTC 评教助手 · v2.2.0");
+        const p = makePanel("UESTC 评教助手 · v2.3.0");
         setStatus("请先逐门打星，再点击开始全自动评教。以下是后续问卷的默认规则，请按实际情况选择。");
         textbookSelect = select(p, "教材单选题", [
             ["original", "原版默认选项（值 0）"], ["manual", "保留已选项，不代填"]
@@ -535,11 +524,15 @@
         aiSelect = select(p, "AI 相关单选题", [
             ["yes", "预选「有／是」"], ["manual", "保留已选项，不代填"]
         ]);
+        teacherStarsSelect = select(p, "教师问卷评分", [
+            ["original", "原版：统一五星"], ["course", "跟随首页课程星级"]
+        ]);
         const existing = getRun();
         if (existing?.config) {
             textbookSelect.value = existing.config.textbook;
             checksSelect.value = existing.config.checks;
             aiSelect.value = existing.config.ai;
+            teacherStarsSelect.value = existing.config.teacherStars || defaults.teacherStars;
         }
         button(p, "保存星级并开始全自动", () => {
             if (!startRun()) return;
@@ -602,7 +595,7 @@
             ...records.map((r, i) => [String(i), r.label + " · " + r.star + "星"])
         ]);
 
-        starSelect = select(p, "教师评分和评语档次", [
+        starSelect = select(p, "评语档次（首页星级）", [
             ["", "请选择星级"],
             ...[5, 4, 3, 2, 1].map(i => [String(i), i + " 星"])
         ]);
@@ -628,7 +621,7 @@
         if (detected >= 0) {
             courseSelect.value = String(detected);
             starSelect.value = String(records[detected].star);
-            setStatus("已匹配课程，评分和评语将使用首页星级。");
+            setStatus("已匹配课程，评语将使用首页星级。");
         } else {
             setStatus("未能唯一匹配课程，请选定课程或星级后点击继续。");
         }
@@ -645,12 +638,6 @@
         if (run?.message && !run.active) setStatus(run.message);
     }
 
-    function showReviewPage() {
-        const p = makePanel("UESTC 评教助手 · 最终核对");
-        setStatus("已停止自动推进。请核对结果并使用教务系统自己的确认/提交按钮。");
-        button(p, "关闭助手", () => p.style.display = "none");
-    }
-
     function runStep(mode, key, run) {
         if (mode === "stars") {
             // 首页只有用户主动点击开始才允许自动推进；不循环改动星级。
@@ -662,11 +649,6 @@
                 advanceOnce(links[0], key, "正在进入下一本教材评价。");
                 return;
             }
-            // 存在未知教材操作时不要跳过剩余教材。
-            const unknown = [...document.querySelectorAll("tr a[onclick]")].filter(el =>
-                usable(el) && !/已评价|已评教|查看结果|修改评价|详情/.test(normalize(visibleText(el)))
-            );
-            if (unknown.length) return pauseRun("教材列表还有未识别的操作，请检查后继续。");
             const next = control("input[value='提交，进入教师评教']");
             if (next) advanceOnce(next, key, "教材评价完成，正在进入教师评教。");
             else pauseRun("未找到进入教师评教的按钮。");
@@ -693,8 +675,15 @@
             if (next) {
                 advanceOnce(next, key, star + " 星评价及评语已填写，正在进入下一门。");
             } else {
-                // 原版可能在最后一门点击「确认」。这里交给本人最终核对和确认。
-                pauseRun("当前教师评价已填写，未发现下一步。请核对后自行确认或提交。");
+                // 原版最后一门点击「确认」进入最终页面；不点击最终「提交」。
+                const confirm = control("input[value='确认']");
+                if (confirm) {
+                    if (advanceOnce(confirm, key, "教师评价已完成，正在进入最终确认页面。")) {
+                        const current = getRun();
+                        if (current) setRun({ ...current, active: false, pending: null,
+                            message: "教师评价已完成，请核对最终结果并手动提交。" });
+                    }
+                } else pauseRun("教师评价已填写，请核对网页并手动提交。");
             }
         }
     }
@@ -716,8 +705,9 @@
         try {
             const mode = pageType();
             const run = getRun();
-            if (mode === "other") {
-                if (run?.active) pauseRun("已离开评教页面，自动评教停止。");
+            // 教务系统的框架页、菜单 iframe 等和评教页可共享 sessionStorage。
+            // 这些页面必须完全忽略，不能修改运行状态或误判退出。
+            if (mode === "other" || mode === "review") {
                 panel?.remove();
                 panel = null;
                 currentMode = "";
@@ -753,14 +743,9 @@
                 currentField = field;
                 if (mode === "stars") showFirstPage();
                 else if (mode === "teacher") showTeacherPage(teacherContext());
-                else if (mode === "review") showReviewPage();
                 else showFlowPage(mode);
             }
 
-            if (mode === "review") {
-                if (run?.active) pauseRun("已到结果或确认页面，请本人手动完成最终提交。");
-                return;
-            }
             if (!run?.active) return;
 
             if (key !== lastObservedKey) {
@@ -770,7 +755,7 @@
 
             if (handlePending(run, key)) return;
 
-            if (Date.now() - lastObservedAt < 750) return;
+            if (Date.now() - lastObservedAt < 400) return;
             runStep(mode, key, run);
         } catch (error) {
             console.error("[UESTC Evaluator]", error);
@@ -779,5 +764,5 @@
     }
 
     update();
-    setInterval(update, 750);
+    setInterval(update, 400);
 })();

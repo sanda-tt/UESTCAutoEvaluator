@@ -2,7 +2,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
 const source = fs.readFileSync(require("node:path").join(__dirname, "UESTC_Evaluator_v2.user.js"), "utf8")
-    .replace(/    update\(\);\s*setInterval\(update, 750\);/, '    globalThis.test = { comments, draftFor, normalize, COMMENT_HISTORY_KEY, eamsPath, matchCourse, writeDraft };');
+    .replace(/    update\(\);\s*setInterval\(update, 400\);/, '    globalThis.test = { comments, draftFor, normalize, COMMENT_HISTORY_KEY, eamsPath, matchCourse, writeDraft };');
 const memory = new Map();
 const field = { value: "", dispatchEvent() {} };
 function load() {
