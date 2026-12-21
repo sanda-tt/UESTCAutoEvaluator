@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         UESTC 评教助手（手动星级 + 分档评语）
 // @namespace    https://github.com/FoxSuzuran
-// @version      2.1.0
-// @description  手动选择课程星级，记录星级并按课程生成分档评语草稿，支持 WebVPN。
+// @version      2.2.0
+// @description  首页手动打星，后续自动完成教材与教师评价、分档评语，保留最终人工提交，支持 WebVPN。
 // @match        https://eams.uestc.edu.cn/eams/*
 // @match        https://webvpn.uestc.edu.cn/https/*/eams/*
 // @grant        GM_setValue
@@ -15,8 +15,6 @@
     "use strict";
 
     const STORE_KEY = "uestc_evaluator_v2_course_stars";
-    // AI「有／是」预填；请根据实际课程情况检查并修改。
-    const PREFILL_AI_YES = true;
     // 参考旧版的两段式组合设计，但按 1–5 星分别维护。
     // 第一段表达学生自己的总体感受，第二段表达感谢、期望或改进建议。
     // 不虚构出勤、作业批改、AI 使用等无法仅凭评分确定的具体事实。
@@ -246,40 +244,220 @@
     }
 
     function prefillAI() {
-        const groups = new Map();
-        document.querySelectorAll("input[type='radio']").forEach(radio => {
-            if (!radio.name) return;
-            if (!groups.has(radio.name)) groups.set(radio.name, []);
-            groups.get(radio.name).push(radio);
-        });
-
         let filled = 0;
-        for (const radios of groups.values()) {
+        for (const radios of radioGroups()) {
             if (radios.length !== 2 || radios.some(r => r.checked)) continue;
 
-            // 只处理能明确识别为 AI 问题的独立题目容器。
-            let scope = radios[0].closest("tr") || radios[0].parentElement;
-            while (scope && scope !== document.body &&
-                   !radios.every(r => scope.contains(r))) {
+            // 从最小容器向外查找题目文字；支持同一个大表格里嵌套多道题。
+            let scope = radios[0].parentElement || radios[0].closest("tr");
+            while (scope && scope !== document.body) {
+                if (radios.every(r => scope.contains(r))) {
+                    const scoped = [...scope.querySelectorAll("input[type='radio']")].filter(usable);
+                    if (scoped.length > 2) break;
+                    const question = normalize(visibleText(scope));
+                    if (scoped.length === 2 &&
+                        /(ai|人工智能).*(内容|技术|辅助)|开发.*智能体|智能体.*开发/.test(question)) {
+                        const positives = radios.filter(positiveOption);
+                        if (positives.length === 1 && selectRadio(positives[0])) filled++;
+                        break;
+                    }
+                }
                 scope = scope.parentElement;
-            }
-            if (!scope || scope === document.body ||
-                scope.querySelectorAll("input[type='radio']").length !== 2) continue;
-
-            const question = normalize(visibleText(scope));
-            if (!/(ai|人工智能).*(内容|技术|辅助)|开发.*智能体|智能体.*开发/.test(question)) continue;
-
-            const positives = radios.filter(positiveOption);
-            if (positives.length === 1) {
-                positives[0].click();
-                if (positives[0].checked) filled++;
             }
         }
         return filled;
     }
 
+    // 每次运行仅限当前标签页和正常的教务系统会话；不会在其他标签页自动启动。
+    const RUN_KEY = "uestc_eval_v22_autorun";
+    const WAIT_MS = 12000;
+    const MAX_RUN_MS = 60 * 60 * 1000;
+    const defaults = { textbook: "original", checks: "original", ai: "yes" };
+
+    function getRun() {
+        try {
+            const run = JSON.parse(sessionStorage.getItem(RUN_KEY) || "null");
+            if (!run || Date.now() - run.startedAt > MAX_RUN_MS) return null;
+            return run;
+        } catch {
+            return null;
+        }
+    }
+
+    function setRun(run) {
+        try {
+            sessionStorage.setItem(RUN_KEY, JSON.stringify(run));
+            return true;
+        } catch {
+            setStatus("浏览器阻止了会话存储，无法安全地跨页面自动推进。");
+            return false;
+        }
+    }
+
+    function pauseRun(message) {
+        const run = getRun();
+        if (run) setRun({ ...run, active: false, pending: null, message });
+        setStatus(message);
+    }
+
+    function recordsForRun() {
+        const run = getRun();
+        return Array.isArray(run?.records) ? run.records : readRecords();
+    }
+
+    function usable(el) {
+        return !!el && el.isConnected && !el.disabled &&
+            el.getAttribute("aria-disabled") !== "true" &&
+            !el.closest("[hidden]") && el.getClientRects().length > 0;
+    }
+
+    function pageType() {
+        const path = eamsPath();
+        if (path === "/eams/evaluate!search.action") return "stars";
+        if (path === "/eams/evaluate!textbookEvalIndex.action" ||
+            path === "/eams/evaluate!finishAnswer.action") return "booklist";
+        if (path === "/eams/evaluate!textbookEval.action") return "book";
+        if (path === "/eams/evaluate!loadQtnaire.action") return "teacher";
+        return path.includes("/eams/evaluate") ? "review" : "other";
+    }
+
+    function control(selector) {
+        const matches = [...document.querySelectorAll(selector)].filter(usable);
+        return matches.length === 1 ? matches[0] : null;
+    }
+
+    function textbookLinks() {
+        return [...document.querySelectorAll("a[onclick]")].filter(el => {
+            if (!usable(el) || !el.closest("tr")) return false;
+            const text = normalize(visibleText(el));
+            const action = el.getAttribute("onclick") || "";
+            if (/已评价|已评教|查看结果|修改评价|详情/.test(text)) return false;
+            return /textbookEval|evaTextbook(?:\.id|%2eid)/i.test(action) ||
+                /^(评价|评教|评教材|教材评价|开始评价|去评价|未评价|未评教)$/.test(text);
+        });
+    }
+
+    function radioGroups() {
+        const groups = new Map();
+        const radios = [...document.querySelectorAll("input[type='radio']")]
+            .filter(el => usable(el) && !el.closest("#uestc-eval-helper-v2"));
+        for (const radio of radios) {
+            // 没有 name 的单选框不猜测所属题目，作为单独组处理。
+            const key = radio.name || radio;
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(radio);
+        }
+        return [...groups.values()];
+    }
+
+    function selectRadio(radio) {
+        if (!radio.checked) radio.click();
+        return radio.checked;
+    }
+
+    function fillTextbook(policy) {
+        const groups = radioGroups();
+        if (!groups.length) return "未识别教材评价选项，请检查页面。";
+        for (const group of groups) {
+            if (group.some(radio => radio.checked)) continue;
+            if (policy !== "original") return "请完成教材单选题，再继续自动评教。";
+            const targets = group.filter(radio => radio.value === "0");
+            if (targets.length !== 1 || !selectRadio(targets[0])) {
+                return "存在未识别的教材评价选项，请手动选择后继续。";
+            }
+        }
+        return "";
+    }
+
+    function setTeacherStars(star) {
+        const fields = firstPageStars();
+        if (!fields.length) return false;
+        for (const field of fields) {
+            field.value = String(star);
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+            field.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        return fields.every(field => Number(field.value) === star);
+    }
+
+    function fillTeacher(star, config, key = stepKey("teacher")) {
+        if (!comments[star]) return "课程星级未识别，请在助手中选择正确课程或星级。";
+        if (!setTeacherStars(star)) return "教师评分字段未识别，请手动核对。";
+
+        if (config.checks === "original") {
+            const checkboxes = [...document.querySelectorAll("input[type='checkbox']")]
+                .filter(el => usable(el) && !el.closest("#uestc-eval-helper-v2"));
+            for (const checkbox of checkboxes) {
+                if (!checkbox.checked) checkbox.click();
+                if (!checkbox.checked) return "有教师复选项未能填写，请手动检查后继续。";
+            }
+        }
+
+        if (config.ai === "yes") prefillAI();
+        if (radioGroups().some(group => !group.some(radio => radio.checked))) {
+            return "还有无法自动确定的单选题，请按实际情况回答后继续。";
+        }
+
+        const field = document.querySelector("#evaText");
+        if (!field) return "未找到教师评语输入框。";
+        const value = "value" in field ? field.value : field.textContent;
+        // 保留用户输入；若同一个控件跨课程复用，更新上一门由脚本生成的草稿，
+        // 不把上一门的评语重复提交给另一门。重新选择档次亦会更新脚本草稿。
+        const run = getRun();
+        const previous = run?.lastDraft;
+        const stale = previous && value === previous.text &&
+            (previous.key !== key || previous.star !== star);
+        if (!String(value || "").trim() || stale) {
+            if (!writeDraft(star, !!stale)) return "评语未生成，请填写后继续。";
+            const current = "value" in field ? field.value : field.textContent;
+            if (run && !setRun({ ...run, lastDraft: { key, star, text: current } })) {
+                return "无法保存当前草稿的运行状态，已停止自动推进。";
+            }
+        }
+        return "";
+    }
+
+    // 不以已经填写的星级和评语为页面身份的一部分，避免把填表误判为翻页。
+    function stepKey(mode) {
+        const path = eamsPath() + location.search;
+        if (mode === "teacher") {
+            const ids = [...document.querySelectorAll("input[type='hidden']")]
+                .filter(el => /(?:^|[._])id$|(?:course|lesson|teacher|qtnaire|evaluate|eva).*id/i.test(el.name || el.id || ""))
+                .filter(el => !/token|csrf|starNum/i.test((el.name || "") + " " + (el.id || "")))
+                .map(el => (el.name || el.id) + "=" + el.value).sort().join("|");
+            return mode + "|" + path + "|" + normalize(teacherContext()) + "|" + ids;
+        }
+        if (mode === "booklist") {
+            return mode + "|" + path + "|" + textbookLinks()
+                .map(el => visibleText(el) + ":" + el.getAttribute("onclick")).join("|");
+        }
+        if (mode === "book") {
+            const rows = [...document.querySelectorAll("tr")];
+            return mode + "|" + path + "|" + normalize(rows.slice(0, 4).map(visibleText).join(" "));
+        }
+        return mode + "|" + path;
+    }
+
+    // 每个页面状态仅触发一次点击。等待真正的页面/课程变化，不重复点提交。
+    function advanceOnce(target, key, message) {
+        const run = getRun();
+        if (!run?.active || run.pending || !usable(target)) return false;
+        const pending = { key, at: Date.now() };
+        if (!setRun({ ...run, pending, message })) return false;
+        setStatus(message);
+        try {
+            target.click();
+            return true;
+        } catch {
+            pauseRun("网页按钮触发失败，请手动检查。");
+            return false;
+        }
+    }
+
     let panel, status, currentMode = "", currentTeacherKey = "", currentField;
-    let courseSelect, starSelect;
+    let courseSelect, starSelect, textbookSelect, checksSelect, aiSelect;
+    let lastObservedKey = "", lastObservedAt = 0, missingFieldSince = 0;
+
     function setStatus(message) {
         if (status) status.textContent = message;
     }
@@ -290,6 +468,16 @@
         el.textContent = text;
         el.addEventListener("click", handler);
         parent.append(el);
+        return el;
+    }
+
+    function select(parent, label, items) {
+        const title = document.createElement("label");
+        title.textContent = label;
+        const el = document.createElement("select");
+        for (const [value, text] of items) el.add(new Option(text, value));
+        title.append(el);
+        parent.append(title);
         return el;
     }
 
@@ -307,124 +495,286 @@
         return panel;
     }
 
-    GM_addStyle(`
-        #uestc-eval-helper-v2 { position:fixed; top:12px; right:12px;
-            width:300px; padding:12px; background:#fff; border:1px solid #b8c6df;
-            border-radius:10px; box-shadow:0 5px 18px #0002; color:#243555;
-            z-index:2147483647; font:14px/1.5 Arial,sans-serif; }
-        #uestc-eval-helper-v2 strong { display:block; margin-bottom:8px; }
-        #uestc-eval-helper-v2 .uestc-help-status {font-size:12px; margin:6px 0;}
-        #uestc-eval-helper-v2 button, #uestc-eval-helper-v2 select {
-            display:block; width:100%; box-sizing:border-box; margin-top:7px;
-            padding:7px; border:1px solid #9cafd0; background:#f5f8ff;
-            color:#243555; border-radius:6px; }
-        #uestc-eval-helper-v2 button {cursor:pointer;}
-    `);
+    GM_addStyle(
+        "#uestc-eval-helper-v2 {position:fixed;top:12px;right:12px;width:300px;padding:12px;background:#fff;border:1px solid #b8c6df;border-radius:10px;box-shadow:0 5px 18px #0002;color:#243555;z-index:2147483647;font:14px/1.5 Arial,sans-serif;}" +
+        "#uestc-eval-helper-v2 strong {display:block;margin-bottom:8px;}" +
+        "#uestc-eval-helper-v2 .uestc-help-status {font-size:12px;margin:6px 0;}" +
+        "#uestc-eval-helper-v2 label {display:block;font-size:12px;margin-top:6px;}" +
+        "#uestc-eval-helper-v2 button,#uestc-eval-helper-v2 select {display:block;width:100%;box-sizing:border-box;margin-top:7px;padding:7px;border:1px solid #9cafd0;background:#f5f8ff;color:#243555;border-radius:6px;}" +
+        "#uestc-eval-helper-v2 button {cursor:pointer;}"
+    );
 
-    function showFirstPage() {
-        const p = makePanel("UESTC 评教助手 · 手动星级");
-        setStatus("先在原网页逐门评星，然后保存。脚本不会修改首页星级。");
-        button(p, "保存我选好的星级", saveStars);
-        button(p, "隐藏助手", () => panel.style.display = "none");
+    function configFromPanel() {
+        return {
+            textbook: textbookSelect?.value || defaults.textbook,
+            checks: checksSelect?.value || defaults.checks,
+            ai: aiSelect?.value || defaults.ai
+        };
     }
 
-    // 普通按钮点击和表单提交时都记录当前星级，支持原网页的下一步。
+    function startRun() {
+        if (!saveStars()) return false;
+        const run = {
+            active: true, startedAt: Date.now(), records: readRecords(),
+            config: configFromPanel(), pending: null, override: null, message: ""
+        };
+        if (!setRun(run)) return false;
+        setStatus("已保存首页星级，自动评教已开启。");
+        return true;
+    }
+
+    function showFirstPage() {
+        const p = makePanel("UESTC 评教助手 · v2.2.0");
+        setStatus("请先逐门打星，再点击开始全自动评教。以下是后续问卷的默认规则，请按实际情况选择。");
+        textbookSelect = select(p, "教材单选题", [
+            ["original", "原版默认选项（值 0）"], ["manual", "保留已选项，不代填"]
+        ]);
+        checksSelect = select(p, "教师复选项", [
+            ["original", "原版：全部勾选"], ["manual", "保留已选项，不代填"]
+        ]);
+        aiSelect = select(p, "AI 相关单选题", [
+            ["yes", "预选「有／是」"], ["manual", "保留已选项，不代填"]
+        ]);
+        const existing = getRun();
+        if (existing?.config) {
+            textbookSelect.value = existing.config.textbook;
+            checksSelect.value = existing.config.checks;
+            aiSelect.value = existing.config.ai;
+        }
+        button(p, "保存星级并开始全自动", () => {
+            if (!startRun()) return;
+            const next = control("input[value='下一步'],button[value='下一步']");
+            if (next) advanceOnce(next, stepKey("stars"), "星级已记录，正在进入教材评价。");
+            else pauseRun("未找到首页下一步，请使用系统按钮。");
+        });
+        button(p, "暂停自动评教", () => pauseRun("已暂停，不会自动点击网页按钮。"));
+        if (existing?.message && !existing.active) setStatus(existing.message);
+    }
+
+    // 使用教务系统原生「下一步」也会启动后续自动流程，星级始终由本人选择。
     document.addEventListener("click", e => {
-        if (!eamsPath().includes("evaluate!search.action")) return;
+        if (pageType() !== "stars") return;
         const target = e.target.closest("button,input[type='submit'],input[type='button'],a");
-        if (!target) return;
-        const text = String(target.value || visibleText(target)).trim();
-        if (text.includes("下一步")) saveStars();
+        if (!target || target.closest("#uestc-eval-helper-v2")) return;
+        if (String(target.value || visibleText(target)).trim() !== "下一步") return;
+        const run = getRun();
+        // 助手自身已登记过点击，避免重新启动或清空待跳转状态。
+        if (run?.active && run.pending) return;
+        if (startRun()) {
+            const started = getRun();
+            setRun({ ...started, pending: { key: stepKey("stars"), at: Date.now() } });
+        }
     }, true);
 
-    document.addEventListener("submit", () => {
-        if (eamsPath().includes("evaluate!search.action")) saveStars();
-    }, true);
+    function resumeRun(mode) {
+        const old = getRun();
+        const records = old?.records || readRecords();
+        if (!records.length) return setStatus("请先返回首页保存课程星级。");
+        let override = null;
+        if (mode === "teacher") {
+            const star = Number(starSelect?.isConnected ? starSelect.value : "");
+            if (Number.isInteger(star) && comments[star]) {
+                override = { key: stepKey("teacher"), star };
+            }
+        }
+        if (setRun({
+            ...old, active: true, startedAt: old?.startedAt || Date.now(),
+            records, config: old?.config || { ...defaults },
+            pending: null, override, message: ""
+        })) {
+            lastObservedAt = Date.now();
+            setStatus("正在继续自动评教。");
+        }
+    }
+
+    function commonButtons(p, mode) {
+        button(p, "暂停自动评教", () => pauseRun("已暂停，可修改当前评价后再继续。"));
+        button(p, "继续自动评教", () => resumeRun(mode));
+    }
 
     function showTeacherPage(context) {
-        const p = makePanel("UESTC 评教助手 · 分档评语");
-        const records = readRecords();
+        const p = makePanel("UESTC 评教助手 · 教师评价");
+        const records = recordsForRun();
         const detected = matchCourse(records, context);
 
-        courseSelect = document.createElement("select");
-        courseSelect.add(new Option("未匹配课程：请手动选择", ""));
-        records.forEach((r, i) => {
-            courseSelect.add(new Option(r.label + " · " + r.star + "星", String(i)));
-        });
-        p.append(courseSelect);
+        courseSelect = select(p, "对应课程", [
+            ["", "未匹配课程：请手动选择"],
+            ...records.map((r, i) => [String(i), r.label + " · " + r.star + "星"])
+        ]);
 
-        starSelect = document.createElement("select");
-        starSelect.add(new Option("请选择星级", ""));
-        for (let i = 5; i >= 1; i--) starSelect.add(new Option(i + " 星评语", String(i)));
-        p.append(starSelect);
+        starSelect = select(p, "教师评分和评语档次", [
+            ["", "请选择星级"],
+            ...[5, 4, 3, 2, 1].map(i => [String(i), i + " 星"])
+        ]);
 
         courseSelect.addEventListener("change", () => {
-            if (courseSelect.value === "") return;
-            const record = records[Number(courseSelect.value)];
-            if (record) {
-                starSelect.value = String(record.star);
-                setStatus("已选定课程及星级，点击生成评语。");
+            const record = courseSelect.value !== "" ? records[Number(courseSelect.value)] : null;
+            if (record) starSelect.value = String(record.star);
+        });
+
+        button(p, "仅生成当前档次评语", () => {
+            const star = Number(starSelect.value);
+            if (!comments[star]) return setStatus("请先选择对应星级。");
+            if (writeDraft(star, true)) {
+                const run = getRun();
+                const field = document.querySelector("#evaText");
+                const value = "value" in field ? field.value : field.textContent;
+                if (run) setRun({ ...run, lastDraft: { key: stepKey("teacher"), star, text: value } });
             }
         });
 
-        button(p, "生成评语（覆盖当前文字）", () => {
-            const star = Number(starSelect.value);
-            if (!comments[star]) return setStatus("请先选择课程或者星级。");
-            writeDraft(star, true);
-        });
-
-        button(p, "补填 AI 问题（有／是）", () => {
-            const count = prefillAI();
-            setStatus(`已补填 ${count} 项；未识别的题目请手动回答。`);
-        });
-
-        if (PREFILL_AI_YES) prefillAI();
+        commonButtons(p, "teacher");
 
         if (detected >= 0) {
             courseSelect.value = String(detected);
             starSelect.value = String(records[detected].star);
-            writeDraft(records[detected].star, false);
+            setStatus("已匹配课程，评分和评语将使用首页星级。");
         } else {
-            setStatus("未能唯一匹配当前课程。请选择课程或星级，再生成评语。");
+            setStatus("未能唯一匹配课程，请选定课程或星级后点击继续。");
+        }
+
+        const run = getRun();
+        if (run?.message && !run.active) setStatus(run.message);
+    }
+
+    function showFlowPage(mode) {
+        const p = makePanel("UESTC 评教助手 · " + (mode === "booklist" ? "教材列表" : "教材评价"));
+        setStatus("自动模式会完成教材评价并进入教师评价。");
+        commonButtons(p, mode);
+        const run = getRun();
+        if (run?.message && !run.active) setStatus(run.message);
+    }
+
+    function showReviewPage() {
+        const p = makePanel("UESTC 评教助手 · 最终核对");
+        setStatus("已停止自动推进。请核对结果并使用教务系统自己的确认/提交按钮。");
+        button(p, "关闭助手", () => p.style.display = "none");
+    }
+
+    function runStep(mode, key, run) {
+        if (mode === "stars") {
+            // 首页只有用户主动点击开始才允许自动推进；不循环改动星级。
+            return;
+        }
+        if (mode === "booklist") {
+            const links = textbookLinks();
+            if (links.length) {
+                advanceOnce(links[0], key, "正在进入下一本教材评价。");
+                return;
+            }
+            // 存在未知教材操作时不要跳过剩余教材。
+            const unknown = [...document.querySelectorAll("tr a[onclick]")].filter(el =>
+                usable(el) && !/已评价|已评教|查看结果|修改评价|详情/.test(normalize(visibleText(el)))
+            );
+            if (unknown.length) return pauseRun("教材列表还有未识别的操作，请检查后继续。");
+            const next = control("input[value='提交，进入教师评教']");
+            if (next) advanceOnce(next, key, "教材评价完成，正在进入教师评教。");
+            else pauseRun("未找到进入教师评教的按钮。");
+            return;
+        }
+        if (mode === "book") {
+            const error = fillTextbook(run.config?.textbook || defaults.textbook);
+            if (error) return pauseRun(error);
+            const next = control("#sub");
+            if (next) advanceOnce(next, key, "教材已填写，正在进入下一项。");
+            else pauseRun("未找到教材评价确认按钮。");
+            return;
+        }
+        if (mode === "teacher") {
+            if (!document.querySelector("#evaText")) return;
+            const records = recordsForRun();
+            const detected = matchCourse(records, teacherContext());
+            const star = run.override?.key === key ? run.override.star :
+                detected >= 0 ? records[detected].star : null;
+            if (!star) return pauseRun("未能唯一匹配课程，请在助手内选择星级并继续。");
+            const error = fillTeacher(star, { ...defaults, ...run.config }, key);
+            if (error) return pauseRun(error);
+            const next = control("input[value='下一步']");
+            if (next) {
+                advanceOnce(next, key, star + " 星评价及评语已填写，正在进入下一门。");
+            } else {
+                // 原版可能在最后一门点击「确认」。这里交给本人最终核对和确认。
+                pauseRun("当前教师评价已填写，未发现下一步。请核对后自行确认或提交。");
+            }
         }
     }
 
-    function update() {
-        const path = eamsPath();
-        if (!path.includes("evaluate")) {
-            panel?.remove();
-            panel = null;
-            currentMode = "";
-            currentTeacherKey = "";
-            currentField = null;
-            return;
-        }
-
-        if (path.includes("evaluate!search.action")) {
-            if (currentMode !== "stars" || !panel?.isConnected) {
-                currentMode = "stars";
-                currentTeacherKey = "";
-                showFirstPage();
-            }
-        } else if (path.includes("evaluate!loadQtnaire.action")) {
-            const field = document.querySelector("#evaText");
-            if (!field) return;
-            const context = teacherContext();
-            const key = normalize(context);
-
-            if (currentMode !== "teacher" || !panel?.isConnected ||
-                currentTeacherKey !== key || currentField !== field) {
-                currentMode = "teacher";
-                currentTeacherKey = key;
-                currentField = field;
-                showTeacherPage(context);
-            }
+    function handlePending(run, key) {
+        if (!run?.pending) return false;
+        if (run.pending.key === key) {
+            if (Date.now() - run.pending.at >= WAIT_MS) {
+                pauseRun("页面未在 12 秒内推进，可能需要确认或有校验错误。请检查后继续。");
+            } else setStatus(run.message || "等待页面跳转…");
         } else {
-            panel?.remove();
-            panel = null;
-            currentMode = "";
-            currentTeacherKey = "";
-            currentField = null;
+            setRun({ ...run, pending: null, override: null, message: "" });
+            lastObservedAt = Date.now();
+        }
+        return true;
+    }
+
+    function update() {
+        try {
+            const mode = pageType();
+            const run = getRun();
+            if (mode === "other") {
+                if (run?.active) pauseRun("已离开评教页面，自动评教停止。");
+                panel?.remove();
+                panel = null;
+                currentMode = "";
+                currentTeacherKey = "";
+                currentField = null;
+                lastObservedKey = "";
+                return;
+            }
+
+            const field = mode === "teacher" ? document.querySelector("#evaText") : null;
+            // AJAX 切页时控件还没加载，给页面足够时间，超时后可人工恢复。
+            if (mode === "teacher" && !field) {
+                if (currentMode !== "teacher-wait" || !panel?.isConnected) {
+                    currentMode = "teacher-wait";
+                    missingFieldSince = Date.now();
+                    const p = makePanel("UESTC 评教助手 · 教师评价");
+                    setStatus("等待教师评价表单加载。");
+                    commonButtons(p, "teacher");
+                }
+                if (run?.active && Date.now() - missingFieldSince >= WAIT_MS) {
+                    pauseRun("教师评价表单未能加载，请检查页面后继续。");
+                }
+                return;
+            }
+            missingFieldSince = 0;
+            const key = stepKey(mode);
+            const teacherKey = mode === "teacher" ? key : "";
+            const rebuild = currentMode !== mode || !panel?.isConnected ||
+                (mode === "teacher" && (currentTeacherKey !== teacherKey || currentField !== field));
+            if (rebuild) {
+                currentMode = mode;
+                currentTeacherKey = teacherKey;
+                currentField = field;
+                if (mode === "stars") showFirstPage();
+                else if (mode === "teacher") showTeacherPage(teacherContext());
+                else if (mode === "review") showReviewPage();
+                else showFlowPage(mode);
+            }
+
+            if (mode === "review") {
+                if (run?.active) pauseRun("已到结果或确认页面，请本人手动完成最终提交。");
+                return;
+            }
+            if (!run?.active) return;
+
+            if (key !== lastObservedKey) {
+                lastObservedKey = key;
+                lastObservedAt = Date.now();
+            }
+
+            if (handlePending(run, key)) return;
+
+            if (Date.now() - lastObservedAt < 750) return;
+            runStep(mode, key, run);
+        } catch (error) {
+            console.error("[UESTC Evaluator]", error);
+            pauseRun("自动评教出现异常，已暂停；请检查当前页面后继续。");
         }
     }
 
